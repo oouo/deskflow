@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-FileCopyrightText: (C) 2026 Deskflow contributors
+SPDX-License-Identifier: MIT
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="Deskflow" Manufacturer="Deskflow contributors" Version="$(var.SetupVersion)"
+          UpgradeCode="682948AE-A2A1-4C52-B368-8297E191422B" Compressed="yes">
+    <BootstrapperApplication>
+      <bal:WixInternalUIBootstrapperApplication />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage Id="DeskflowMsi" SourceFile="$(var.InstallerPath)" />
+    </Chain>
+  </Bundle>
+</Wix>

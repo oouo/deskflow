@@ -36,8 +36,9 @@ jobs:
             (inputs.platform == 'universal' || contains(github.event.head_commit.message, '[macos-universal]')) && '["universal"]' ||
             (inputs.platform == 'macos' || contains(github.event.head_commit.message, '[macos-only]')) && '["macos"]' ||
             (inputs.platform == 'windows' || contains(github.event.head_commit.message, '[windows-only]')) && '["windows"]' ||
-            '["windows","macos"]') }}
+            '["windows","universal"]') }}
     env:
+      PACKAGE: ${{ matrix.os == 'windows' && 'Deskflow-Windows-x64.exe' || 'Deskflow-macOS.dmg' }}
       NATIVE_TESTS: ${{ matrix.os == 'windows' && 'ClipboardImageTests MSWindowsClipboardTests' || 'OSXClipboardTests' }}
 
     steps:
@@ -102,63 +103,22 @@ jobs:
               --no-tests=error --timeout 60 -R "^${suite}$"
           done
 
-      - name: Package Windows installer and portable archive
+      - name: Build and install the Windows x64 setup EXE
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          cmake --build build --config Release --target package --parallel 4
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($pattern in 'deskflow-*-win-x64.msi', 'deskflow-*-win-x64-portable.zip') {
-            if (!(Get-ChildItem -Path build -Filter $pattern -File)) { throw "Missing $pattern" }
-          }
+        timeout-minutes: 8
+        run: ./deploy/windows/package-clipboard.ps1 -OutputFile "build/$env:PACKAGE"
 
-      - name: Package macOS disk image
+      - name: Build DMG and test the signed GUI and core
         if: runner.os == 'macOS'
         shell: bash
-        run: |
-          # 与上游保持一致, 对偶发的 DMG 挂载失败进行有限重试.
-          for attempt in 1 2 3; do
-            if cmake --build build --config Release --target package --parallel 4; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+        timeout-minutes: 8
+        run: bash deploy/mac/package-clipboard.sh "build/$PACKAGE" "${{ matrix.os }}"
 
-      - name: Verify both slices of the packaged application
-        if: matrix.os == 'universal'
-        shell: bash
-        run: |
-          set -eu
-          dmg=$(ls build/deskflow-*.dmg)
-          mount="$RUNNER_TEMP/clipboard-check"
-          echo Y | hdiutil attach "$dmg" -nobrowse -mountpoint "$mount"
-          trap 'hdiutil detach "$mount"' EXIT
-          app="$mount/Deskflow.app/Contents"
-          lipo -archs "$app/MacOS/deskflow-core"
-          lipo "$app/MacOS/deskflow-core" -verify_arch arm64 x86_64
-          lipo "$app/MacOS/Deskflow" -verify_arch arm64 x86_64
-          while IFS= read -r -d '' binary; do
-            if file -b "$binary" | grep -q 'Mach-O'; then
-              lipo "$binary" -verify_arch arm64 x86_64
-            fi
-          done < <(find "$app" -type f -print0)
-          hdiutil detach "$mount"
-          trap - EXIT
-          mv "$dmg" "build/deskflow-clipboard-${{ github.run_number }}-macos-universal.dmg"
-
-      - name: Run the packaged core
-        uses: ./.github/actions/test-package
-        timeout-minutes: 3
-
-      - name: Upload installation files
+      - name: Upload the installer without an outer archive
         uses: actions/upload-artifact@v7
         with:
-          name: deskflow-clipboard-${{ matrix.os == 'windows' && 'windows-x64' || matrix.os == 'universal' && 'macos-universal' || 'macos-arm64' }}
-          path: |
-            build/deskflow-*-win-x64.msi
-            build/deskflow-*-win-x64-portable.zip
-            build/deskflow-*-macos-*.dmg
+          path: build/${{ env.PACKAGE }}
           if-no-files-found: error
-          compression-level: 0
+          archive: false
           retention-days: 14

@@ -12,9 +12,10 @@ test builds without the upstream release team's signature or notarization.
 
 ## Use matching packages
 
-- Target platforms are Windows x64 and Apple Silicon with macOS 14 or newer. The Windows
-  portable archive does not install the service. Stop the existing core before trying another
-  build. Keep the previous installer and settings for rollback.
+- Download the single Windows x64 setup EXE or the macOS DMG directly from the workflow.
+  The EXE embeds the service installer. The default Mac build supports Apple Silicon and Intel on
+  macOS 14 or newer. It uses local ad-hoc signatures and has no Developer ID or Apple notarization.
+  Keep the previous installer and settings for rollback.
 - Use packages built from the same application source on both computers. A CI-only retry
   may produce a different package number. Older peers ignore the new image format IDs.
 - Enable clipboard sharing on the server. The existing limit covers the entire serialized

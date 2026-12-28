@@ -58,6 +58,7 @@ jobs:
         uses: ./.github/actions/install-dependencies
         with:
           qt-version: 6.11.3
+          build-openssl: ${{ matrix.os == 'universal' }}
           vcpkg-triplet: ${{ matrix.os == 'windows' && 'x64-windows-release' || '' }}
 
       - name: Prepare dual-architecture OpenSSL and configure universal build

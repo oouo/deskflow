@@ -12,7 +12,7 @@ on:
         description: Build target
         type: choice
         default: both
-        options: [both, macos, windows]
+        options: [both, macos, windows, universal]
 
 permissions:
   contents: read
@@ -24,8 +24,8 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/fix/image-clipboard'
-    name: ${{ matrix.os == 'windows' && 'windows-x64' || 'macos-arm64' }}
-    runs-on: ${{ matrix.os == 'windows' && 'windows-2022' || 'macos-26' }}
+    name: ${{ matrix.os == 'windows' && 'windows-x64' || matrix.os == 'universal' && 'macos-universal' || 'macos-arm64' }}
+    runs-on: ${{ matrix.os == 'windows' && 'windows-2022' || matrix.os == 'universal' && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -33,6 +33,7 @@ jobs:
         # A platform-only retry keeps the other platform's tested package.
         os: >-
           ${{ fromJSON(
+            (inputs.platform == 'universal' || contains(github.event.head_commit.message, '[macos-universal]')) && '["universal"]' ||
             (inputs.platform == 'macos' || contains(github.event.head_commit.message, '[macos-only]')) && '["macos"]' ||
             (inputs.platform == 'windows' || contains(github.event.head_commit.message, '[windows-only]')) && '["windows"]' ||
             '["windows","macos"]') }}
@@ -59,7 +60,27 @@ jobs:
           qt-version: 6.11.3
           vcpkg-triplet: ${{ matrix.os == 'windows' && 'x64-windows-release' || '' }}
 
+      - name: Prepare dual-architecture OpenSSL and configure universal build
+        if: matrix.os == 'universal'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: |
+          set -euo pipefail
+          qtroot="${QT_ROOT_DIR:-$(qmake -query QT_INSTALL_PREFIX)}"
+          lipo "$qtroot/lib/QtCore.framework/QtCore" -verify_arch arm64 x86_64
+          bash .github/scripts/clipboard-universal-ssl.sh
+          prefix="$RUNNER_TEMP/universal-ssl"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON \
+            -DPACKAGE_VERSION_LABEL=clipboard-${{ github.run_number }} \
+            '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=14 \
+            -DOPENSSL_INCLUDE_DIR="$prefix/include" \
+            -DOPENSSL_SSL_LIBRARY="$prefix/lib/libssl.a" \
+            -DOPENSSL_CRYPTO_LIBRARY="$prefix/lib/libcrypto.a"
+
       - name: Configure
+        if: matrix.os != 'universal'
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON
@@ -103,6 +124,28 @@ jobs:
           done
           exit 1
 
+      - name: Verify both slices of the packaged application
+        if: matrix.os == 'universal'
+        shell: bash
+        run: |
+          set -eu
+          dmg=$(ls build/deskflow-*.dmg)
+          mount="$RUNNER_TEMP/clipboard-check"
+          echo Y | hdiutil attach "$dmg" -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/Deskflow.app/Contents"
+          lipo -archs "$app/MacOS/deskflow-core"
+          lipo "$app/MacOS/deskflow-core" -verify_arch arm64 x86_64
+          lipo "$app/MacOS/Deskflow" -verify_arch arm64 x86_64
+          while IFS= read -r -d '' binary; do
+            if file -b "$binary" | grep -q 'Mach-O'; then
+              lipo "$binary" -verify_arch arm64 x86_64
+            fi
+          done < <(find "$app" -type f -print0)
+          hdiutil detach "$mount"
+          trap - EXIT
+          mv "$dmg" "build/deskflow-clipboard-${{ github.run_number }}-macos-universal.dmg"
+
       - name: Run the packaged core
         uses: ./.github/actions/test-package
         timeout-minutes: 3
@@ -110,11 +153,11 @@ jobs:
       - name: Upload installation files
         uses: actions/upload-artifact@v7
         with:
-          name: deskflow-clipboard-${{ matrix.os == 'windows' && 'windows-x64' || 'macos-arm64' }}
+          name: deskflow-clipboard-${{ matrix.os == 'windows' && 'windows-x64' || matrix.os == 'universal' && 'macos-universal' || 'macos-arm64' }}
           path: |
             build/deskflow-*-win-x64.msi
             build/deskflow-*-win-x64-portable.zip
-            build/deskflow-*-macos-arm64.dmg
+            build/deskflow-*-macos-*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

@@ -9,16 +9,34 @@ if [[ $2 == universal ]]; then
   archs+=(x86_64)
 fi
 
-# 使用项目自己的 install 和 macdeployqt, 在无交互的运行器上直接制作镜像.
 stage=$(mktemp -d "$RUNNER_TEMP/deskflow-stage.XXXXXX")
 mount=$(mktemp -d "$RUNNER_TEMP/deskflow-mount.XXXXXX")
-cmake --install build --config Release --prefix "$stage"
-hdiutil create -srcfolder "$stage" -volname Deskflow -format UDZO -fs HFS+ "$output"
+if [[ -n ${3:-} ]]; then
+  # 重打包时只读挂载原包, 直接复用已签名的应用, 不重新编译或签名.
+  hdiutil verify "$3"
+  hdiutil attach -readonly -nobrowse -mountpoint "$stage" "$3"
+  trap 'hdiutil detach "$stage"' EXIT
+  codesign --verify --deep --strict --all-architectures "$stage/Deskflow.app"
+else
+  cmake --install build --config Release --prefix "$stage"
+fi
+
+# 直接写入访达布局, 避免在 CI 上等待 Finder 和 AppleScript 交互.
+tools=$(mktemp -d "$RUNNER_TEMP/deskflow-dmg.XXXXXX")
+python3 -m venv "$tools"
+python="$tools/bin/python"
+"$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+  dmgbuild==1.6.7 ds-store==1.3.4 mac-alias==2.2.4
+layout="$(dirname "$0")/clipboard-dmg.py"
+"$python" "$layout" build "$stage/Deskflow.app" "$output"
 hdiutil verify "$output"
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$output"
-trap 'hdiutil detach "$mount"' EXIT
+trap 'hdiutil detach "$mount"; if [[ -n ${3:-} ]]; then hdiutil detach "$stage"; fi' EXIT
 
 app="$mount/Deskflow.app"
+"$python" "$layout" verify "$mount"
+diff -qr "$stage/Deskflow.app" "$app"
+echo "Verified identical application contents"
 contents="$app/Contents"
 codesign --verify --deep --strict --all-architectures --verbose=2 "$app"
 test -f "$contents/Frameworks/QtWidgets.framework/Versions/A/QtWidgets"

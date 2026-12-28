@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/fix/image-clipboard'
+    if: github.ref == 'refs/heads/fix/image-clipboard' && !contains(github.event.head_commit.message, '[macos-repack]')
     name: ${{ matrix.os == 'windows' && 'windows-x64' || matrix.os == 'universal' && 'macos-universal' || 'macos-arm64' }}
     runs-on: ${{ matrix.os == 'windows' && 'windows-2022' || matrix.os == 'universal' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
@@ -119,6 +119,46 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           path: build/${{ env.PACKAGE }}
+          if-no-files-found: error
+          archive: false
+          retention-days: 14
+
+  # 仅更新安装窗口时, 用提交正文中的 Source-DMG: <artifact-id> <sha256> 指定已测试的原包.
+  repack-mac:
+    if: github.ref == 'refs/heads/fix/image-clipboard' && contains(github.event.head_commit.message, '[macos-repack]')
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Get the original DMG and verify its checksum
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          read -r artifact digest <<< "$(git log -1 --format=%B | awk '/^Source-DMG: / { print $2, $3 }')"
+          [[ $artifact =~ ^[0-9]+$ && $digest =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/source.dmg"
+          printf '%s  %s\n' "$digest" "$RUNNER_TEMP/source.dmg" | shasum -a 256 -c -
+
+      - name: Repackage and test the original signed application
+        shell: bash
+        run: bash deploy/mac/package-clipboard.sh Deskflow-macOS.dmg universal "$RUNNER_TEMP/source.dmg"
+
+      - name: Upload only the DMG
+        uses: actions/upload-artifact@v7
+        with:
+          path: Deskflow-macOS.dmg
           if-no-files-found: error
           archive: false
           retention-days: 14

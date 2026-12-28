@@ -126,7 +126,8 @@ jobs:
   # 仅更新安装窗口时, 用提交正文中的 Source-DMG: <artifact-id> <sha256> 指定已测试的原包.
   repack-mac:
     if: github.ref == 'refs/heads/fix/image-clipboard' && contains(github.event.head_commit.message, '[macos-repack]')
-    runs-on: macos-15
+    # 原包包含两种架构. 首次用上次出包的 Intel 队列, 重试时切换另一个机池.
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26-intel' || 'macos-15-intel' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -155,7 +156,7 @@ jobs:
         shell: bash
         run: |
           echo "Native runtime: $(uname -m)"
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           bash deploy/mac/package-clipboard.sh Deskflow-macOS.dmg universal "$RUNNER_TEMP/source.dmg"
 
       - name: Upload only the DMG

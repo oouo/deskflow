@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
+# SPDX-License-Identifier: MIT
+
+name: Clipboard build
+
+on:
+  push:
+    branches: [fix/image-clipboard]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/fix/image-clipboard'
+    name: ${{ matrix.target.name }}
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - name: windows-x64
+            runner: windows-2022
+            os: windows
+            config-args: -G Ninja
+            vcpkg-triplet: x64-windows-release
+            native-test: ClipboardImageTests MSWindowsClipboardTests
+            packages: |
+              build/deskflow-*-win-x64.msi
+              build/deskflow-*-win-x64-portable.zip
+          - name: macos-arm64
+            runner: macos-15
+            os: macos
+            config-args: -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14
+            native-test: OSXClipboardTests
+            packages: build/deskflow-*-macos-arm64.dmg
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: amd64
+          spectre: true
+
+      - name: Install Qt and platform dependencies
+        id: deps
+        uses: ./.github/actions/install-dependencies
+        with:
+          qt-version: 6.11.3
+          vcpkg-triplet: ${{ matrix.target.vcpkg-triplet }}
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON
+          -DPACKAGE_VERSION_LABEL=clipboard-${{ github.run_number }}
+          ${{ matrix.target.config-args }} ${{ steps.deps.outputs.vcpkg-cmake-config }}
+
+      - name: Build applications and tests
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Test clipboard, chunk transfer and native conversion
+        timeout-minutes: 5
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          for suite in ClipboardTests ClipboardChunksTests ServerProxyTests ${{ matrix.target.native-test }}; do
+            ctest --test-dir build/src/unittests -C Release --output-on-failure \
+              --no-tests=error --timeout 60 -R "^${suite}$"
+          done
+
+      - name: Package Windows installer and portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target package --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($pattern in 'deskflow-*-win-x64.msi', 'deskflow-*-win-x64-portable.zip') {
+            if (!(Get-ChildItem -Path build -Filter $pattern -File)) { throw "Missing $pattern" }
+          }
+
+      - name: Package macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # 与上游保持一致, 对偶发的 DMG 挂载失败进行有限重试.
+          for attempt in 1 2 3; do
+            if cmake --build build --config Release --target package --parallel 4; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Run the packaged core
+        uses: ./.github/actions/test-package
+        timeout-minutes: 3
+
+      - name: Upload installation files
+        uses: actions/upload-artifact@v7
+        with:
+          name: deskflow-clipboard-${{ matrix.target.name }}
+          path: ${{ matrix.target.packages }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

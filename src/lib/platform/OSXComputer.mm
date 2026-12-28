@@ -22,6 +22,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayInvalidException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/OptionTypes.h"
 #include "mt/CondVar.h"
 #include "mt/Lock.h"
 #include "mt/Mutex.h"
@@ -228,10 +229,9 @@ void *OSXComputer::getEventTarget() const
   return const_cast<OSXComputer *>(this);
 }
 
-bool OSXComputer::getClipboard(ClipboardID, IClipboard *dst) const
+bool OSXComputer::getClipboard(ClipboardID id, IClipboard *dst) const
 {
-  Clipboard::copy(dst, &m_pasteboard);
-  return true;
+  return id == kClipboardClipboard && m_pasteboard.copyTo(dst);
 }
 
 void OSXComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -691,9 +691,9 @@ void OSXComputer::hideCursor()
 
 void OSXComputer::enable()
 {
-  // watch the clipboard
-  m_clipboardTimer = m_events->newTimer(1.0, nullptr);
-  m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
+  if (m_isOnComputer) {
+    startClipboardPoll();
+  }
 
   m_axTimer = m_events->newTimer(1.0, nullptr);
   m_events->addHandler(EventTypes::Timer, m_axTimer, [this](const auto &) { checkAXPermissions(); });
@@ -774,11 +774,7 @@ void OSXComputer::disable()
   }
   // FIXME -- allow system to enter power saving mode
 
-  if (m_clipboardTimer != nullptr) {
-    m_events->removeHandler(EventTypes::Timer, m_clipboardTimer);
-    m_events->deleteTimer(m_clipboardTimer);
-    m_clipboardTimer = nullptr;
-  }
+  stopClipboardPoll();
 
   if (m_axTimer != nullptr) {
     m_events->removeHandler(EventTypes::Timer, m_axTimer);
@@ -793,6 +789,7 @@ void OSXComputer::enter()
 {
   m_isOnComputer = true;
   showCursor();
+  startClipboardPoll();
 
   if (m_isPrimary) {
     // re-couple the mouse to the cursor, undoing the capture from leave()
@@ -831,17 +828,47 @@ void OSXComputer::leave()
     CGAssociateMouseAndMouseCursorPosition(false);
   }
 
+  // a copy made since the last poll would otherwise wait until the pointer comes back
+  checkClipboards();
+  stopClipboardPoll();
+
   // now off computer
   m_isOnComputer = false;
 }
 
-bool OSXComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool OSXComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
-  if (src != nullptr) {
-    LOG_DEBUG("setting clipboard");
-    Clipboard::copy(&m_pasteboard, src);
+  // macos has one pasteboard, so writing the selection would overwrite the clipboard
+  if (id == kClipboardSelection) {
+    LOG_DEBUG("ignoring selection, macos has no selection");
+    return true;
   }
-  return true;
+
+  if (src == nullptr)
+    return true;
+
+  LOG_DEBUG("setting clipboard");
+  return Clipboard::copy(&m_pasteboard, src);
+}
+
+void OSXComputer::startClipboardPoll()
+{
+  if (m_clipboardTimer != nullptr) {
+    return;
+  }
+
+  // macos has no clipboard change notification, so polling is the only way, and it costs power: poll only while here
+  m_clipboardTimer = m_events->newTimer(kClipboardPollSeconds, nullptr);
+  m_events->addHandler(EventTypes::Timer, m_clipboardTimer, [this](const auto &) { checkClipboards(); });
+}
+
+void OSXComputer::stopClipboardPoll()
+{
+  if (m_clipboardTimer != nullptr) {
+    m_events->removeHandler(EventTypes::Timer, m_clipboardTimer);
+    m_events->deleteTimer(m_clipboardTimer);
+    m_clipboardTimer = nullptr;
+  }
 }
 
 void OSXComputer::checkClipboards()
@@ -850,7 +877,6 @@ void OSXComputer::checkClipboards()
   if (m_pasteboard.synchronize()) {
     LOG_DEBUG("clipboard changed");
     sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
   }
 }
 
@@ -883,9 +909,12 @@ void OSXComputer::resetOptions()
   // no options
 }
 
-void OSXComputer::setOptions(const OptionsList &)
+void OSXComputer::setOptions(const OptionsList &options)
 {
-  // no options
+  for (size_t i = 0; i + 1 < options.size(); i += 2) {
+    if (options[i] == kOptionClipboardSharingSize)
+      m_pasteboard.setMaximumImageBytes(static_cast<size_t>(options[i + 1]) * 1024);
+  }
 }
 
 void OSXComputer::setSequenceNumber(uint32_t seqNum)

@@ -16,6 +16,8 @@ public:
   MSWindowsClipboardBitmapConverter() = default;
   ~MSWindowsClipboardBitmapConverter() override = default;
 
+  static bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedData);
+
   // IMSWindowsClipboardConverter overrides
   IClipboard::Format getFormat() const override;
   UINT getWin32Format() const override;

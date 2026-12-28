@@ -23,7 +23,6 @@
 #include "deskflow/PacketStreamFilter.h"
 #include "deskflow/ProtocolTypes.h"
 #include "deskflow/ProtocolUtil.h"
-#include "deskflow/StreamChunker.h"
 #include "deskflow/ipc/CoreIpc.h"
 #include "net/IDataSocket.h"
 #include "net/ISocketFactory.h"
@@ -238,9 +237,9 @@ bool Client::leave()
   m_computer->leave();
 
   if (m_enableClipboard) {
-    // send clipboards that we own and that have changed
+    // a copy is sent when it's made, and reading a large clipboard again here would block input
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-      if (m_ownClipboard[id]) {
+      if (m_ownClipboard[id] && !m_sentClipboard[id]) {
         sendClipboard(id);
       }
     }
@@ -387,23 +386,28 @@ void Client::sendClipboard(ClipboardID id)
   if (clipboard.open(m_timeClipboard[id])) {
     clipboard.close();
   }
-  m_computer->getClipboard(id, &clipboard);
+  if (!m_computer->getClipboard(id, &clipboard)) {
+    return;
+  }
 
   // check time
   if (m_timeClipboard[id] == 0 || clipboard.getTime() != m_timeClipboard[id]) {
-    // marshall the data
-    std::string data = clipboard.marshall();
-    if (data.size() >= m_maximumClipboardSize * 1024) {
-      LOG_WARN("not sending clipboard data, exceeds limit: %zu KB", m_maximumClipboardSize);
+    const auto bytes = clipboard.marshalledSize();
+    if (bytes <= sizeof(uint32_t) || bytes > m_maximumClipboardSize * 1024) {
+      // Do not re-read the same unsupported or oversized copy when leaving the screen.
+      m_sentClipboard[id] = true;
+      m_dataClipboard[id].clear();
+      LOG_DEBUG("skipped clipboard %d, size=%zu, limit=%zu", id, bytes, m_maximumClipboardSize * 1024);
       return;
     }
+    auto data = clipboard.marshall();
 
     // save new time
     m_timeClipboard[id] = clipboard.getTime();
     // save and send data if different or not yet sent
     if (!m_sentClipboard[id] || data != m_dataClipboard[id]) {
       m_sentClipboard[id] = true;
-      m_dataClipboard[id] = data;
+      m_dataClipboard[id] = std::move(data);
       m_server->onClipboardChanged(id, &clipboard);
     }
   }
@@ -657,11 +661,8 @@ void Client::handleClipboardGrabbed(const Event &event)
   m_sentClipboard[info->m_id] = false;
   m_timeClipboard[info->m_id] = 0;
 
-  // if we're not the active computer then send the clipboard now,
-  // otherwise we'll wait until we leave.
-  if (!m_active) {
-    sendClipboard(info->m_id);
-  }
+  // send now rather than on leave, so a wayland server gets it while it's still allowed to offer it locally
+  sendClipboard(info->m_id);
 }
 
 void Client::handleHello()

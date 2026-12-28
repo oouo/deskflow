@@ -1,6 +1,6 @@
 /*
  * Deskflow -- mouse and keyboard sharing utility
- * SPDX-FileCopyrightText: (C) 2012 - 2016 Synergy App Ltd
+ * SPDX-FileCopyrightText: (C) 2012 - 2016, 2026 Synergy App Ltd
  * SPDX-FileCopyrightText: (C) 2004 Chris Schoeneman
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
@@ -9,8 +9,11 @@
 
 #include "base/Log.h"
 
+#include <algorithm>
 #include <assert.h>
 #include <vector>
+
+#include <QLocale>
 
 //
 // IClipboard
@@ -44,7 +47,7 @@ void IClipboard::unmarshall(IClipboard *clipboard, const std::string_view &data,
         break;
       }
       // get the format id
-      auto format = static_cast<IClipboard::Format>(readUInt32(index));
+      const auto formatId = readUInt32(index);
       index += 4;
 
       // get the size of the format data
@@ -60,8 +63,8 @@ void IClipboard::unmarshall(IClipboard *clipboard, const std::string_view &data,
       // save the data if it's a known format.  if either the client
       // or server supports more clipboard formats than the other
       // then one of them will get a format >= TotalFormats here.
-      if (format < IClipboard::Format::TotalFormats) {
-        clipboard->add(format, std::string(index, size));
+      if (formatId < static_cast<uint32_t>(Format::TotalFormats)) {
+        clipboard->add(static_cast<Format>(formatId), std::string(index, size));
       }
       index += size;
     }
@@ -135,10 +138,12 @@ bool IClipboard::copy(IClipboard *dst, const IClipboard *src, Time time)
   if (src->open(time)) {
     if (dst->open(time)) {
       if (dst->empty()) {
-        for (int32_t format = 0; format != static_cast<int>(Format::TotalFormats); ++format) {
-          auto eFormat = (IClipboard::Format)format;
-          if (src->has(eFormat)) {
-            dst->add(eFormat, src->get(eFormat));
+        for (const auto format : kCopyOrder) {
+          if (src->has(format)) {
+            const auto payload = src->get(format);
+            if (!payload.empty() || (!isFile(format) && format != Format::Bitmap)) {
+              dst->add(format, payload);
+            }
           }
         }
         success = true;
@@ -164,4 +169,44 @@ void IClipboard::writeUInt32(std::string *buf, uint32_t v)
   *buf += static_cast<uint8_t>((v >> 16) & 0xff);
   *buf += static_cast<uint8_t>((v >> 8) & 0xff);
   *buf += static_cast<uint8_t>(v & 0xff);
+}
+
+QByteArray IClipboard::formatSize(size_t bytes)
+{
+  return QLocale::c()
+      .formattedDataSize(static_cast<qint64>(bytes), 1, QLocale::DataSizeTraditionalFormat)
+      .toLower()
+      .toUtf8();
+}
+
+bool IClipboard::isImageFile(Format format)
+{
+  return std::ranges::find(kImageFiles, format) != std::end(kImageFiles);
+}
+
+bool IClipboard::isFile(Format format)
+{
+  return isImageFile(format) || format == Format::RTF;
+}
+
+bool IClipboard::isRedundantImage(Format format, const std::function<bool(Format)> &available)
+{
+  bool redundant = false;
+  if (format == Format::Bitmap) {
+    redundant = std::ranges::any_of(kImageFiles, available);
+  } else if (const auto still = std::ranges::find(kStillImages, format); still != std::end(kStillImages)) {
+    redundant = std::any_of(std::begin(kStillImages), still, available);
+  }
+  return redundant;
+}
+
+std::optional<IClipboard::Format> IClipboard::sourceToSend(Format format, const std::function<bool(Format)> &available)
+{
+  std::optional<Format> source;
+  if (format != Format::Bitmap && available(format) && !isRedundantImage(format, available)) {
+    source = format;
+  } else if (format == Format::PNG && available(Format::Bitmap) && !isRedundantImage(Format::Bitmap, available)) {
+    source = Format::Bitmap;
+  }
+  return source;
 }

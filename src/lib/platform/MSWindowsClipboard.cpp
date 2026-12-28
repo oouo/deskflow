@@ -1,7 +1,7 @@
 /*
  * Deskflow -- mouse and keyboard sharing utility
  * SPDX-FileCopyrightText: (C) 2026 Deskflow Developers
- * SPDX-FileCopyrightText: (C) 2012 - 2016 Synergy App Ltd
+ * SPDX-FileCopyrightText: (C) 2012 - 2016, 2026 Synergy App Ltd
  * SPDX-FileCopyrightText: (C) 2002 Chris Schoeneman
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
  */
@@ -9,10 +9,21 @@
 #include "platform/MSWindowsClipboard.h"
 
 #include "base/Log.h"
+#include "platform/ClipboardImage.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
+#include "platform/MSWindowsClipboardImageConverter.h"
+#include "platform/MSWindowsClipboardRawConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
+
+#include <algorithm>
+#include <functional>
+#include <iterator>
+
+#include <QByteArrayList>
+#include <QScopeGuard>
+#include <QString>
 
 //
 // MSWindowsClipboard
@@ -28,8 +39,26 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window)
 {
   // add converters, most desired first
   m_converters.push_back(new MSWindowsClipboardUTF16Converter);
+
+  // apps look for image files under the standard names, and qt apps under the mime type
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"PNG", IClipboard::Format::PNG));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/png", IClipboard::Format::PNG));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"JFIF", IClipboard::Format::JPEG));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/jpeg", IClipboard::Format::JPEG));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/webp", IClipboard::Format::WebP));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(CF_TIFF, IClipboard::Format::TIFF));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/tiff", IClipboard::Format::TIFF));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"GIF", IClipboard::Format::GIF));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/gif", IClipboard::Format::GIF));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"image/svg+xml", IClipboard::Format::SVG));
+
+  // raw pixels: the bitmap is written for apps that only paste bitmaps, and all of these are read to send as png
   m_converters.push_back(new MSWindowsClipboardBitmapConverter);
+  m_converters.push_back(new MSWindowsClipboardImageConverter(L"image/bmp", "BMP"));
+
   m_converters.push_back(new MSWindowsClipboardHTMLConverter);
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"Rich Text Format", IClipboard::Format::RTF));
+  m_converters.push_back(new MSWindowsClipboardRawConverter(L"text/rtf", IClipboard::Format::RTF));
 }
 
 MSWindowsClipboard::~MSWindowsClipboard()
@@ -89,19 +118,48 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
     LOG_DEBUG("not adding 0 bytes to clipboard format: %d", format);
     return;
   }
-  bool isSucceeded = false;
-  // convert data to win32 form
-  for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
-    IMSWindowsClipboardConverter *converter = *index;
 
-    // skip converters for other formats
-    if (converter->getFormat() == format) {
+  if (format == Format::Bitmap) {
+    std::string normalised;
+    const auto &dib = MSWindowsClipboardBitmapConverter::normaliseMalformedMacDib(data, normalised) ? normalised : data;
+    if (writeFormat(format, dib) && !isAvailable(Format::PNG)) {
+      const auto pixels = QByteArray::fromRawData(dib.data(), static_cast<qsizetype>(dib.size()));
+      const auto png = deskflow::ClipboardImage::dibToImage(pixels, "PNG");
+      if (!png.isEmpty())
+        writeFormat(Format::PNG, png.toStdString());
+    }
+    return;
+  }
+
+  writeFormat(format, data);
+  const auto *imageFormat = deskflow::ClipboardImage::qtFormat(format);
+  if (imageFormat == nullptr || IsClipboardFormatAvailable(CF_DIB))
+    return;
+
+  // 保留原始文件, 同时为聊天应用提供 PNG, 为画图和 Office 提供 CF_DIB.
+  const auto encoded = QByteArray::fromRawData(data.data(), static_cast<qsizetype>(data.size()));
+  QByteArray png;
+  const bool needsPng = format != Format::PNG && !isAvailable(Format::PNG);
+  const auto dib = deskflow::ClipboardImage::imageToDib(encoded, imageFormat, needsPng ? &png : nullptr);
+  if (!png.isEmpty())
+    writeFormat(Format::PNG, png.toStdString());
+  if (!dib.isEmpty())
+    writeFormat(Format::Bitmap, dib.toStdString());
+}
+
+bool MSWindowsClipboard::writeFormat(Format format, const std::string &data)
+{
+  // apps look for a file under different names, so it goes under all of them
+  const bool writeEveryConverter = isFile(format);
+  bool isSucceeded = false;
+  for (auto *converter : m_converters) {
+    if (converter->getFormat() == format && (!isSucceeded || writeEveryConverter)) {
       HANDLE win32Data = converter->fromIClipboard(data);
       if (win32Data != nullptr) {
-        LOG_DEBUG("add %d bytes to clipboard format: %d", data.size(), format);
+        const auto size = formatSize(data.size());
+        LOG_DEBUG("adding to clipboard, format: %d, size: %s", format, size.constData());
         m_facade->write(win32Data, converter->getWin32Format());
         isSucceeded = true;
-        break;
       } else {
         LOG_DEBUG("failed to convert clipboard data to platform format");
       }
@@ -111,6 +169,8 @@ void MSWindowsClipboard::add(Format format, const std::string &data)
   if (!isSucceeded) {
     LOG_DEBUG("missed clipboard data convert for format: %d", format);
   }
+
+  return isSucceeded;
 }
 
 bool MSWindowsClipboard::open(Time time) const
@@ -154,6 +214,75 @@ IClipboard::Time MSWindowsClipboard::getTime() const
 
 bool MSWindowsClipboard::has(Format format) const
 {
+  return sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this)).has_value();
+}
+
+std::string MSWindowsClipboard::get(Format format) const
+{
+  const auto source = sourceToSend(format, std::bind_front(&MSWindowsClipboard::isAvailable, this));
+  std::string data;
+  if (source == Format::Bitmap) {
+    data = deskflow::ClipboardImage::dibToImage(QByteArray::fromStdString(read(Format::Bitmap)), "PNG").toStdString();
+  } else if (source) {
+    data = read(*source);
+  } else {
+    LOG_WARN("clipboard has nothing to send for format: %d", format);
+  }
+  return data;
+}
+
+bool MSWindowsClipboard::readSnapshot(IClipboard &dst, DWORD &sequence) const
+{
+  sequence = 0;
+  if (!dst.open(0))
+    return false;
+  const auto closeSnapshot = qScopeGuard([&dst] { dst.close(); });
+  if (!dst.empty())
+    return false;
+
+  bool copied = false;
+  std::string dib;
+  {
+    if (!open(0))
+      return false;
+    const auto closeSystem = qScopeGuard([this] { close(); });
+    const auto available = std::bind_front(&MSWindowsClipboard::isAvailable, this);
+    for (int i = 0; i < static_cast<int>(Format::TotalFormats); ++i) {
+      const auto format = static_cast<Format>(i);
+      const auto source = sourceToSend(format, available);
+      if (!source)
+        continue;
+
+      if (*source == Format::Bitmap) {
+        dib = read(Format::Bitmap);
+        continue;
+      }
+      const auto data = read(*source);
+      if (!data.empty()) {
+        dst.add(format, data);
+        copied = true;
+      } else if (deskflow::ClipboardImage::qtFormat(format) != nullptr && available(Format::Bitmap)) {
+        dib = read(Format::Bitmap);
+      }
+    }
+    // 延迟渲染会改变序号, 以同一次打开中实际取到的内容为准.
+    sequence = GetClipboardSequenceNumber();
+  }
+
+  // 大图转码期间必须释放系统剪贴板, 用户仍可复制下一项.
+  if (!dib.empty()) {
+    const auto pixels = QByteArray::fromRawData(dib.data(), static_cast<qsizetype>(dib.size()));
+    const auto png = deskflow::ClipboardImage::dibToImage(pixels, "PNG");
+    if (!png.isEmpty()) {
+      dst.add(Format::PNG, png.toStdString());
+      copied = true;
+    }
+  }
+  return copied;
+}
+
+bool MSWindowsClipboard::isAvailable(Format format) const
+{
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
     IMSWindowsClipboardConverter *converter = *index;
     if (converter->getFormat() == format) {
@@ -165,14 +294,14 @@ bool MSWindowsClipboard::has(Format format) const
   return false;
 }
 
-std::string MSWindowsClipboard::get(Format format) const
+std::string MSWindowsClipboard::read(Format format) const
 {
-  // find the converter for the first clipboard format we can handle
+  // an image file can be under several names, so use the first one on the clipboard
   IMSWindowsClipboardConverter *converter = nullptr;
   for (ConverterList::const_iterator index = m_converters.begin(); index != m_converters.end(); ++index) {
 
     converter = *index;
-    if (converter->getFormat() == format) {
+    if (converter->getFormat() == format && IsClipboardFormatAvailable(converter->getWin32Format())) {
       break;
     }
     converter = nullptr;
@@ -193,8 +322,33 @@ std::string MSWindowsClipboard::get(Format format) const
     return std::string();
   }
 
-  // convert
+  if (GlobalSize(win32Data) > static_cast<SIZE_T>(deskflow::ClipboardImage::kMaxImageBytes)) {
+    LOG_WARN("clipboard data too large to read, format: %d", static_cast<int>(format));
+    return {};
+  }
   return converter->toIClipboard(win32Data);
+}
+
+void MSWindowsClipboard::logUnreadableFormats() const
+{
+  const bool readable = std::ranges::any_of(m_converters, [](const IMSWindowsClipboardConverter *converter) {
+    return IsClipboardFormatAvailable(converter->getWin32Format()) != 0;
+  });
+  if (readable || CountClipboardFormats() == 0) {
+    return;
+  }
+
+  QByteArrayList formats;
+  if (open(0)) {
+    UINT format = 0;
+    while ((format = EnumClipboardFormats(format)) != 0) {
+      wchar_t name[256];
+      const int length = GetClipboardFormatNameW(format, name, static_cast<int>(std::size(name)));
+      formats.append(length > 0 ? QString::fromWCharArray(name, length).toUtf8() : QByteArray::number(format));
+    }
+    close();
+  }
+  LOG_DEBUG("clipboard has no format we can read, formats: %s", formats.join(", ").constData());
 }
 
 void MSWindowsClipboard::clearConverters()

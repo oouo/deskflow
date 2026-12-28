@@ -18,10 +18,13 @@ private Q_SLOTS:
   void formatDataChunk();
   void endFormatData();
   void assembleAllowsDataAtExpectedSizeAndLimit();
+  void assembleIgnoresStaleClipboardChunks();
   void assembleRejectsDataBeyondExpectedSize();
   void assembleRefusesExpectedSizeBeyondLimit();
   void assembleDiscardsOversizeTransferThenAcceptsNext();
   void assembleAcceptsStartDuringOversizeTransfer();
+  void describeTransferUsesMillisecondsUnderOneSecond();
+  void describeTransferUsesSecondsFromOneSecond();
 
 private:
   Log m_log;

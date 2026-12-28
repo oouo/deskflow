@@ -251,6 +251,28 @@ void ClipboardChunksTests::assembleAllowsDataAtExpectedSizeAndLimit()
   QVERIFY(!state.active);
 }
 
+void ClipboardChunksTests::assembleIgnoresStaleClipboardChunks()
+{
+  MemoryStream stream;
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataStart, "4"));
+  stream.push(encodeClipboardMsg(0, 6, ChunkType::DataChunk, "old!"));
+  stream.push(encodeClipboardMsg(1, 7, ChunkType::DataEnd, ""));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataChunk, "new!"));
+  stream.push(encodeClipboardMsg(0, 7, ChunkType::DataEnd, ""));
+  std::string cached;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  ClipboardChunkAssemblyState state;
+  const auto next = [&] { return ClipboardChunk::assemble(&stream, cached, id, seq, state, 4); };
+  QCOMPARE(next(), TransferState::Started);
+  QCOMPARE(next(), TransferState::InProgress);
+  QCOMPARE(next(), TransferState::InProgress);
+  QVERIFY(cached.empty());
+  QCOMPARE(next(), TransferState::InProgress);
+  QCOMPARE(next(), TransferState::Finished);
+  QCOMPARE(cached, std::string("new!"));
+}
+
 void ClipboardChunksTests::assembleRejectsDataBeyondExpectedSize()
 {
   MemoryStream stream;
@@ -334,6 +356,16 @@ void ClipboardChunksTests::assembleAcceptsStartDuringOversizeTransfer()
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::InProgress);
   QCOMPARE(ClipboardChunk::assemble(&stream, cached, id, seq, state, 4), TransferState::Finished);
   QCOMPARE(cached, std::string("WXYZ"));
+}
+
+void ClipboardChunksTests::describeTransferUsesMillisecondsUnderOneSecond()
+{
+  QCOMPARE(ClipboardChunk::describeTransfer(788596, 40), QByteArray("770.1 kb in 40 ms"));
+}
+
+void ClipboardChunksTests::describeTransferUsesSecondsFromOneSecond()
+{
+  QCOMPARE(ClipboardChunk::describeTransfer(104857600, 1210), QByteArray("100.0 mb in 1.21 seconds"));
 }
 
 QTEST_MAIN(ClipboardChunksTests)

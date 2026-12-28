@@ -8,7 +8,7 @@ endif()
 create_test(
   NAME ServerProxyTests
   DEPENDS client
-  LIBS arch base io mt net platform server app ${extra_libs}
+  LIBS arch base io mt net platform server app Qt6::Gui ${extra_libs}
   SOURCE ServerProxyTests.cpp
   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/src/lib/client"
 )

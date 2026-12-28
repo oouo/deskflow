@@ -113,6 +113,18 @@ void Clipboard::unmarshall(const std::string &data, Time time)
   IClipboard::unmarshall(this, data, time);
 }
 
+size_t Clipboard::marshalledSize() const
+{
+  std::scoped_lock lock{m_mutex};
+  size_t size = sizeof(uint32_t);
+  for (int i = 0; i < static_cast<int>(Format::TotalFormats); ++i) {
+    if (m_added[i]) {
+      size += 2 * sizeof(uint32_t) + m_data[i].size();
+    }
+  }
+  return size;
+}
+
 std::string Clipboard::marshall() const
 {
   return IClipboard::marshall(this);

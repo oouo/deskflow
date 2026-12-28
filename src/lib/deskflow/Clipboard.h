@@ -42,6 +42,9 @@ public:
   */
   std::string marshall() const;
 
+  //! Exact wire size, including the format count and each format header.
+  size_t marshalledSize() const;
+
   //@}
 
   // IClipboard overrides

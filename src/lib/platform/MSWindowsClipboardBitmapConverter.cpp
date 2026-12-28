@@ -9,16 +9,17 @@
 #include "platform/MSWindowsClipboardBitmapConverter.h"
 
 #include "base/Log.h"
+#include "platform/ClipboardImage.h"
 
 #include <QtEndian>
 
 #include <cstdlib>
 #include <limits>
 
-namespace {
-bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedData)
+bool MSWindowsClipboardBitmapConverter::normaliseMalformedMacDib(const std::string &data, std::string &normalisedData)
 {
-  if (data.size() < sizeof(BITMAPINFOHEADER)) {
+  if (data.size() < sizeof(BITMAPINFOHEADER) ||
+      data.size() > static_cast<size_t>(deskflow::ClipboardImage::kMaxImageBytes)) {
     return false;
   }
 
@@ -42,14 +43,12 @@ bool normaliseMalformedMacDib(const std::string &data, std::string &normalisedDa
     return false;
   }
 
-  normalisedData = data.substr(0, sizeof(BITMAPINFOHEADER));
+  normalisedData = data;
   qToLittleEndian<quint32>(sizeof(BITMAPINFOHEADER), reinterpret_cast<quint8 *>(&normalisedData[0]));
   qToLittleEndian<quint32>(BI_RGB, reinterpret_cast<quint8 *>(&normalisedData[0]) + 16);
-  normalisedData += data.substr(sizeof(BITMAPINFOHEADER));
   LOG_INFO("normalised malformed macOS clipboard image to BI_RGB");
   return true;
 }
-} // namespace
 
 //
 // MSWindowsClipboardBitmapConverter
@@ -74,6 +73,10 @@ MSWindowsClipboardBitmapConverter::fromIClipboard(const std::string &data) const
     clipboardData = &normalisedData;
   }
 
+  const auto dib = QByteArray::fromRawData(clipboardData->data(), static_cast<qsizetype>(clipboardData->size()));
+  if (!deskflow::ClipboardImage::dibPixelOffset(dib))
+    return nullptr;
+
   // copy to memory handle
   HGLOBAL gData = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, clipboardData->size());
   if (gData != nullptr) {
@@ -93,12 +96,19 @@ MSWindowsClipboardBitmapConverter::fromIClipboard(const std::string &data) const
 
 std::string MSWindowsClipboardBitmapConverter::toIClipboard(HANDLE data) const
 {
-  // get datator
+  const auto srcSize = GlobalSize(data);
+  if (srcSize < sizeof(BITMAPINFOHEADER) || srcSize > static_cast<SIZE_T>(deskflow::ClipboardImage::kMaxImageBytes))
+    return {};
   LPVOID src = GlobalLock(data);
   if (src == nullptr) {
     return std::string();
   }
-  uint32_t srcSize = (uint32_t)GlobalSize(data);
+  const auto dib = QByteArray::fromRawData(static_cast<const char *>(src), static_cast<qsizetype>(srcSize));
+  const auto offset = deskflow::ClipboardImage::dibPixelOffset(dib);
+  if (!offset) {
+    GlobalUnlock(data);
+    return {};
+  }
 
   // check image type
   const BITMAPINFO *bitmap = static_cast<const BITMAPINFO *>(src);
@@ -141,27 +151,22 @@ std::string MSWindowsClipboardBitmapConverter::toIClipboard(HANDLE data) const
     return std::string();
   }
 
-  // find the start of the pixel data
-  const char *srcBits = (const char *)bitmap + bitmap->bmiHeader.biSize;
-  if (bitmap->bmiHeader.biBitCount >= 16) {
-    if (bitmap->bmiHeader.biCompression == BI_BITFIELDS &&
-        (bitmap->bmiHeader.biBitCount == 16 || bitmap->bmiHeader.biBitCount == 32)) {
-      srcBits += 3 * sizeof(DWORD);
-    }
-  } else if (bitmap->bmiHeader.biClrUsed != 0) {
-    srcBits += bitmap->bmiHeader.biClrUsed * sizeof(RGBQUAD);
-  } else {
-    // http://msdn.microsoft.com/en-us/library/ke55d167(VS.80).aspx
-    srcBits += (1i64 << bitmap->bmiHeader.biBitCount) * sizeof(RGBQUAD);
-  }
+  const char *srcBits = static_cast<const char *>(src) + offset;
 
   // copy source image to destination image
   HDC dstDC = CreateCompatibleDC(dc);
   HGDIOBJ oldBitmap = SelectObject(dstDC, dst);
-  SetDIBitsToDevice(dstDC, 0, 0, w, absHeight, 0, 0, 0, absHeight, srcBits, bitmap, DIB_RGB_COLORS);
+  const auto lines = SetDIBitsToDevice(dstDC, 0, 0, w, absHeight, 0, 0, 0, absHeight, srcBits, bitmap, DIB_RGB_COLORS);
   SelectObject(dstDC, oldBitmap);
   DeleteDC(dstDC);
   GdiFlush();
+
+  if (!lines) {
+    DeleteObject(dst);
+    ReleaseDC(nullptr, dc);
+    GlobalUnlock(data);
+    return {};
+  }
 
   // extract data
   std::string image((const char *)&info, info.biSize);

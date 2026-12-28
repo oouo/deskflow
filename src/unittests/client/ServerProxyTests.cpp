@@ -11,9 +11,13 @@
 #include "client/Client.h"
 #include "client/ServerProxy.h"
 #include "deskflow/AppUtil.h"
+#include "deskflow/Clipboard.h"
 #include "deskflow/ProtocolTypes.h"
+#include "deskflow/ClipboardChunk.h"
 #include "io/IStream.h"
 
+#include <QBuffer>
+#include <QImage>
 #include <QTest>
 
 #include <algorithm>
@@ -79,8 +83,9 @@ public:
     return static_cast<uint32_t>(bytesToRead);
   }
 
-  void write(const void *, uint32_t) override
+  void write(const void *buffer, uint32_t size) override
   {
+    m_written.emplace_back(static_cast<const char *>(buffer), size);
   }
 
   void flush() override
@@ -115,8 +120,14 @@ public:
     return static_cast<uint32_t>(std::min<size_t>(total, UINT32_MAX));
   }
 
+  const std::vector<std::string> &written() const
+  {
+    return m_written;
+  }
+
 private:
   std::deque<std::string> m_chunks;
+  std::vector<std::string> m_written;
   bool m_inputShutdown = false;
 };
 
@@ -252,6 +263,25 @@ Client *undereferenceableClient()
   return reinterpret_cast<Client *>(0x1);
 }
 
+void fillWithText(Clipboard &clipboard, size_t size)
+{
+  clipboard.open(0);
+  clipboard.empty();
+  clipboard.add(IClipboard::Format::Text, std::string(size, 'a'));
+  clipboard.close();
+}
+
+uint8_t clipboardChunkType(const std::string &message)
+{
+  // the chunk type follows the 4-byte message code, 1-byte clipboard id and 4-byte sequence number
+  return static_cast<uint8_t>(message.at(9));
+}
+
+ClipboardID clipboardChunkId(const std::string &message)
+{
+  return static_cast<ClipboardID>(message.at(4));
+}
+
 TestAppUtil &testAppUtil()
 {
   static TestAppUtil util;
@@ -326,6 +356,147 @@ void ServerProxyTests::parseHandshakeMessage_protocolError_queuesRefusalRequest(
   QVERIFY(request->kind() == Client::DisconnectRequest::Kind::Refuse);
   QVERIFY(request->refusalReason() == deskflow::core::ConnectionRefusal::ProtocolError);
   QCOMPARE(QString::fromUtf8(request->message()), QStringLiteral("server reported a protocol error"));
+}
+
+void ServerProxyTests::onClipboardChanged_largeClipboard_sendsOneChunkPerFlush()
+{
+  RecordingEventQueue events;
+  FakeStream stream;
+  ServerProxy proxy(undereferenceableClient(), &stream, &events);
+  Clipboard clipboard;
+  fillWithText(clipboard, 150 * 1024);
+
+  proxy.onClipboardChanged(kClipboardClipboard, &clipboard);
+
+  QCOMPARE(stream.written().size(), static_cast<size_t>(2));
+  QCOMPARE(clipboardChunkType(stream.written().at(0)), ChunkType::DataStart);
+  QCOMPARE(clipboardChunkType(stream.written().at(1)), ChunkType::DataChunk);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(3));
+  QCOMPARE(clipboardChunkType(stream.written().at(2)), ChunkType::DataChunk);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(4));
+  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+  QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataEnd);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+}
+
+void ServerProxyTests::onClipboardChanged_otherClipboardInFlight_waitsForTransferToEnd()
+{
+  RecordingEventQueue events;
+  FakeStream stream;
+  ServerProxy proxy(undereferenceableClient(), &stream, &events);
+  Clipboard clipboard;
+  fillWithText(clipboard, 100 * 1024);
+  Clipboard selection;
+  fillWithText(selection, 10);
+
+  proxy.onClipboardChanged(kClipboardClipboard, &clipboard);
+  proxy.onClipboardChanged(kClipboardSelection, &selection);
+
+  QCOMPARE(stream.written().size(), static_cast<size_t>(2));
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(6));
+  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataEnd);
+  QCOMPARE(clipboardChunkId(stream.written().at(3)), kClipboardClipboard);
+  QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataStart);
+  QCOMPARE(clipboardChunkId(stream.written().at(4)), kClipboardSelection);
+  QCOMPARE(clipboardChunkType(stream.written().at(5)), ChunkType::DataChunk);
+  QCOMPARE(clipboardChunkId(stream.written().at(5)), kClipboardSelection);
+}
+
+void ServerProxyTests::onClipboardChanged_sameClipboardInFlight_restartsTransfer()
+{
+  RecordingEventQueue events;
+  FakeStream stream;
+  ServerProxy proxy(undereferenceableClient(), &stream, &events);
+  Clipboard older;
+  fillWithText(older, 150 * 1024);
+  Clipboard newer;
+  fillWithText(newer, 10);
+
+  proxy.onClipboardChanged(kClipboardClipboard, &older);
+  proxy.onClipboardChanged(kClipboardClipboard, &newer);
+
+  QCOMPARE(stream.written().size(), static_cast<size_t>(4));
+  QCOMPARE(clipboardChunkType(stream.written().at(2)), ChunkType::DataStart);
+  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+  QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataEnd);
+
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+}
+
+void ServerProxyTests::clipboardImageRoundTrip()
+{
+  // 合成含透明像素的跨分块图片, 不访问系统剪贴板.
+  QImage image(384, 256, QImage::Format_ARGB32);
+  uint32_t color = 13;
+  for (int y = 0; y < image.height(); ++y) {
+    for (int x = 0; x < image.width(); ++x) {
+      color = color * 1664525u + 1013904223u;
+      image.setPixel(x, y, color);
+    }
+  }
+  QByteArray png;
+  QBuffer buffer(&png);
+  QVERIFY(buffer.open(QIODevice::WriteOnly));
+  QVERIFY(image.save(&buffer, "PNG"));
+  buffer.close();
+  QVERIFY(png.size() > 64 * 1024);
+
+  Clipboard source;
+  QVERIFY(source.open(0));
+  source.add(IClipboard::Format::PNG, png.toStdString());
+  source.add(IClipboard::Format::Text, "caption");
+  source.close();
+  QCOMPARE(source.marshalledSize(), source.marshall().size());
+
+  RecordingEventQueue events;
+  FakeStream outgoing;
+  ServerProxy proxy(undereferenceableClient(), &outgoing, &events);
+  proxy.onClipboardChanged(kClipboardClipboard, &source);
+  const size_t chunks = (source.marshalledSize() + 65535) / 65536;
+  for (size_t i = 0; i < chunks; ++i) {
+    QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, outgoing.getEventTarget())));
+  }
+  QCOMPARE(outgoing.written().size(), chunks + 2);
+
+  FakeStream incoming;
+  std::string cached;
+  ClipboardChunkAssemblyState state;
+  ClipboardID id = kClipboardEnd;
+  uint32_t seq = 0;
+  for (size_t i = 0; i < outgoing.written().size(); ++i) {
+    const auto &packet = outgoing.written()[i];
+    QVERIFY(packet.starts_with("DCLP"));
+    incoming.push(packet.substr(4));
+    const auto result = ClipboardChunk::assemble(&incoming, cached, id, seq, state, source.marshalledSize());
+    const auto expected = i == 0 ? TransferState::Started
+                                 : (i == chunks + 1 ? TransferState::Finished : TransferState::InProgress);
+    QCOMPARE(result, expected);
+  }
+  QCOMPARE(id, kClipboardClipboard);
+  Clipboard received;
+  received.unmarshall(cached, 0);
+  QVERIFY(received.open(0));
+  QCOMPARE(received.get(IClipboard::Format::Text), std::string("caption"));
+  const auto restored = QByteArray::fromStdString(received.get(IClipboard::Format::PNG));
+  received.close();
+  QCOMPARE(restored, png);
+  QCOMPARE(QImage::fromData(restored, "PNG").convertToFormat(image.format()), image);
 }
 
 QTEST_MAIN(ServerProxyTests)

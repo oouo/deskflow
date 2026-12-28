@@ -22,6 +22,7 @@
 #include "deskflow/Clipboard.h"
 #include "deskflow/DisplayException.h"
 #include "deskflow/KeyMap.h"
+#include "deskflow/OptionTypes.h"
 #include "platform/MSWindowsClipboard.h"
 #include "platform/MSWindowsDesks.h"
 #include "platform/MSWindowsEventQueueBuffer.h"
@@ -31,6 +32,7 @@
 #include <Shlobj.h>
 #include <algorithm>
 #include <comutil.h>
+#include <exception>
 #include <string.h>
 
 // suppress warning about GetVersionEx, which is used indirectly in this
@@ -142,6 +144,9 @@ MSWindowsComputer::~MSWindowsComputer()
 {
   assert(s_computer != nullptr);
 
+  if (m_clipboardReader.joinable()) {
+    m_clipboardReader.join();
+  }
   if (m_isEnabled) {
     disable();
   }
@@ -186,6 +191,11 @@ void MSWindowsComputer::enable()
   // install our clipboard snooper
   if (!AddClipboardFormatListener(m_window)) {
     LOG_WARN("failed to add the clipboard format listener: %d", GetLastError());
+  }
+
+  // WM_CLIPBOARDUPDATE 只通知后续变化, 启动时已有的内容也要异步读取.
+  if (m_isPrimary) {
+    checkClipboards();
   }
 
   // track the active desk and (re)install the hooks
@@ -318,41 +328,38 @@ void MSWindowsComputer::leave()
   m_isOnComputer = false;
 }
 
-bool MSWindowsComputer::setClipboard(ClipboardID, const IClipboard *src)
+bool MSWindowsComputer::setClipboard(ClipboardID id, const IClipboard *src)
 {
-  MSWindowsClipboard dst(m_window);
-  if (src != nullptr) {
-    // save clipboard data
-    return Clipboard::copy(&dst, src);
-  } else {
-    // assert clipboard ownership
-    if (!dst.open(0)) {
-      return false;
-    }
-    dst.empty();
-    dst.close();
+  // windows has one clipboard, so writing the selection would overwrite the clipboard
+  if (id == kClipboardSelection) {
+    LOG_DEBUG("ignoring selection, windows has no selection");
     return true;
   }
+
+  if (!m_clipboardSharing || !m_hasClipboardBudget)
+    return false;
+
+  // grab 只代表远端准备传输, 等实际数据到达再替换本地内容.
+  if (src == nullptr) {
+    m_remoteGrabSequenceNumber = GetClipboardSequenceNumber();
+    m_clipboardSequenceNumber = m_remoteGrabSequenceNumber;
+    m_clipboardSnapshot.reset();
+    return true;
+  }
+  MSWindowsClipboard dst(m_window);
+  return Clipboard::copy(&dst, src);
 }
 
 void MSWindowsComputer::checkClipboards()
 {
-  // if we think we own the clipboard but we don't then somebody
-  // grabbed the clipboard on this computer without us knowing.
-  // tell the server that this computer grabbed the clipboard.
-  //
-  // this works around bugs in the clipboard viewer chain.
-  // sometimes NT will simply never send WM_DRAWCLIPBOARD
-  // messages for no apparent reason and rebooting fixes the
-  // problem.  since we don't want a broken clipboard until the
-  // next reboot we do this double check.  clipboard ownership
-  // won't be reflected on other computers until we leave but at
-  // least the clipboard itself will work.
-  if (m_ownClipboard && !MSWindowsClipboard::isOwnedByDeskflow()) {
-    LOG_DEBUG("clipboard changed: lost ownership and no notification received");
-    m_ownClipboard = false;
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
+  if (!m_isEnabled || !m_clipboardSharing || !m_hasClipboardBudget)
+    return;
+
+  // 补偿遗漏的系统通知, 避免同一张图每次切屏都重新编码.
+  const DWORD sequence = GetClipboardSequenceNumber();
+  if (sequence && sequence != m_clipboardSequenceNumber) {
+    m_clipboardSequenceNumber = sequence;
+    onClipboardChange();
   }
 }
 
@@ -396,11 +403,25 @@ void MSWindowsComputer::screensaver(bool activate)
 void MSWindowsComputer::resetOptions()
 {
   m_desks->resetOptions();
+  m_clipboardSharing = !m_isPrimary || Settings::value(Settings::Server::EnableClipboard).toBool();
+  m_hasClipboardBudget = !m_isPrimary || Settings::value(Settings::Server::ClipboardSize).toUInt() != 0;
 }
 
 void MSWindowsComputer::setOptions(const OptionsList &options)
 {
   m_desks->setOptions(options);
+  for (size_t i = 0; i + 1 < options.size(); i += 2) {
+    if (options[i] == kOptionClipboardSharing)
+      m_clipboardSharing = options[i + 1] != 0;
+    else if (options[i] == kOptionClipboardSharingSize)
+      m_hasClipboardBudget = options[i + 1] != 0;
+  }
+  if (!m_clipboardSharing || !m_hasClipboardBudget) {
+    m_clipboardSnapshot.reset();
+    m_clipboardSequenceNumber = 0;
+  } else if (m_isPrimary) {
+    checkClipboards();
+  }
 }
 
 void MSWindowsComputer::setSequenceNumber(uint32_t seqNum)
@@ -418,11 +439,15 @@ void *MSWindowsComputer::getEventTarget() const
   return const_cast<MSWindowsComputer *>(this);
 }
 
-bool MSWindowsComputer::getClipboard(ClipboardID, IClipboard *dst) const
+bool MSWindowsComputer::getClipboard(ClipboardID id, IClipboard *dst) const
 {
-  MSWindowsClipboard src(m_window);
-  Clipboard::copy(dst, &src);
-  return true;
+  // 新快照就绪后会主动上报, 切屏线程不能同步等待或再次转码.
+  if (!m_clipboardSharing || !m_hasClipboardBudget || id != kClipboardClipboard || !m_clipboardSnapshot ||
+      !m_snapshotSequenceNumber ||
+      m_snapshotSequenceNumber != GetClipboardSequenceNumber()) {
+    return false;
+  }
+  return Clipboard::copy(dst, m_clipboardSnapshot.get());
 }
 
 void MSWindowsComputer::getShape(int32_t &x, int32_t &y, int32_t &w, int32_t &h) const
@@ -936,16 +961,15 @@ bool MSWindowsComputer::onEvent(HWND, UINT msg, WPARAM wParam, LPARAM lParam, LR
 {
   switch (msg) {
 
-  case WM_CLIPBOARDUPDATE: {
-    DWORD clipboardSequenceNumber = GetClipboardSequenceNumber();
-    LOG_DEBUG("clipboard update: sequence number %d, current %d", clipboardSequenceNumber, m_clipboardSequenceNumber);
+  case WM_CLIPBOARDUPDATE:
+    checkClipboards();
+    *result = 0;
+    return true;
 
-    if (clipboardSequenceNumber && (clipboardSequenceNumber != m_clipboardSequenceNumber)) {
-      m_clipboardSequenceNumber = clipboardSequenceNumber;
-      onClipboardChange();
-    }
-    return 0; // message processed
-  }
+  case kClipboardReadMessage:
+    onClipboardRead();
+    *result = 0;
+    return true;
 
   case WM_DISPLAYCHANGE:
     return onDisplayChange();
@@ -1346,18 +1370,80 @@ bool MSWindowsComputer::onDisplayChange()
 
 void MSWindowsComputer::onClipboardChange()
 {
+  m_clipboardSnapshot.reset();
+  m_snapshotSequenceNumber = 0;
   // now notify client that somebody changed the clipboard (unless
   // we're the owner).
   if (!MSWindowsClipboard::isOwnedByDeskflow()) {
     if (m_ownClipboard) {
       LOG_DEBUG("clipboard changed: lost ownership");
-      m_ownClipboard = false;
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
-      sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardSelection);
+    } else {
+      LOG_DEBUG("clipboard changed by another app");
     }
+
+    // grab on every copy, not only the first, so each one is sent straight away
+    m_ownClipboard = false;
+    startClipboardRead();
   } else if (!m_ownClipboard) {
     LOG_DEBUG("clipboard changed: %s owned", kAppId);
     m_ownClipboard = true;
+  }
+}
+
+void MSWindowsComputer::startClipboardRead()
+{
+  if (m_clipboardReader.joinable()) {
+    LOG_DEBUG("clipboard changed while reading, reading again when done");
+    return;
+  }
+
+  // a read waits for the source app to render its data, which takes seconds for a large copy
+  LOG_DEBUG("reading clipboard in the background");
+  m_readingSequenceNumber = 0;
+  m_readingClipboard = std::make_unique<Clipboard>();
+  m_clipboardReader = std::thread([this] {
+    try {
+      MSWindowsClipboard src(nullptr);
+      if (!src.readSnapshot(*m_readingClipboard, m_readingSequenceNumber)) {
+        m_readingClipboard.reset();
+        src.logUnreadableFormats();
+      }
+    } catch (const std::exception &error) {
+      LOG_WARN("clipboard read failed: %s", error.what());
+      m_readingClipboard.reset();
+    }
+    PostMessage(m_window, kClipboardReadMessage, 0, 0);
+  });
+}
+
+void MSWindowsComputer::onClipboardRead()
+{
+  if (!m_clipboardReader.joinable()) {
+    return;
+  }
+  m_clipboardReader.join();
+  const DWORD sequence = GetClipboardSequenceNumber();
+  // 远端已接管时丢弃延迟完成的旧图. 新的本地复制有新序号, 仍应上报.
+  if (!m_isEnabled || !m_clipboardSharing || !m_hasClipboardBudget || !sequence ||
+      sequence == m_remoteGrabSequenceNumber || MSWindowsClipboard::isOwnedByDeskflow()) {
+    m_readingClipboard.reset();
+    return;
+  }
+  if (!m_readingSequenceNumber) {
+    // 打开剪贴板失败, 允许下次切屏重试, 不要发布空快照.
+    m_clipboardSequenceNumber = 0;
+    m_readingClipboard.reset();
+    return;
+  }
+  m_clipboardSequenceNumber = sequence;
+  if (sequence != m_readingSequenceNumber) {
+    startClipboardRead();
+    return;
+  }
+  if (m_readingClipboard) {
+    m_clipboardSnapshot = std::move(m_readingClipboard);
+    m_snapshotSequenceNumber = sequence;
+    sendClipboardEvent(EventTypes::ClipboardGrabbed, kClipboardClipboard);
   }
 }
 

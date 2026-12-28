@@ -10,12 +10,13 @@ Based on Deskflow v1.27.0 and the clipboard changes in
 at b7ce2c4. This branch retains the v1.27.0 settings and size limit. These are community
 test builds without the upstream release team's signature or notarization.
 
-## Use both packages from one run
+## Use matching packages
 
 - Target platforms are Windows x64 and Apple Silicon with macOS 14 or newer. The Windows
   portable archive does not install the service. Stop the existing core before trying another
   build. Keep the previous installer and settings for rollback.
-- Use the same build on both computers. Older peers ignore the new image format IDs.
+- Use packages built from the same application source on both computers. A CI-only retry
+  may produce a different package number. Older peers ignore the new image format IDs.
 - Enable clipboard sharing on the server. The existing limit covers the entire serialized
   clipboard, including text, HTML, image data and framing. For example, a 32 MiB limit can
   accommodate most screenshots. The default is still 3 MiB. Adjust clipboardSize in the

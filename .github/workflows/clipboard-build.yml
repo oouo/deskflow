@@ -7,6 +7,12 @@ on:
   push:
     branches: [fix/image-clipboard]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Build target
+        type: choice
+        default: both
+        options: [both, macos, windows]
 
 permissions:
   contents: read
@@ -18,28 +24,20 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/fix/image-clipboard'
-    name: ${{ matrix.target.name }}
-    runs-on: ${{ matrix.target.runner }}
+    name: ${{ matrix.os == 'windows' && 'windows-x64' || 'macos-arm64' }}
+    runs-on: ${{ matrix.os == 'windows' && 'windows-2022' || 'macos-26' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - name: windows-x64
-            runner: windows-2022
-            os: windows
-            config-args: -G Ninja
-            vcpkg-triplet: x64-windows-release
-            native-test: ClipboardImageTests MSWindowsClipboardTests
-            packages: |
-              build/deskflow-*-win-x64.msi
-              build/deskflow-*-win-x64-portable.zip
-          - name: macos-arm64
-            runner: macos-15
-            os: macos
-            config-args: -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14
-            native-test: OSXClipboardTests
-            packages: build/deskflow-*-macos-arm64.dmg
+        # A platform-only retry keeps the other platform's tested package.
+        os: >-
+          ${{ fromJSON(
+            (inputs.platform == 'macos' || contains(github.event.head_commit.message, '[macos-only]')) && '["macos"]' ||
+            (inputs.platform == 'windows' || contains(github.event.head_commit.message, '[windows-only]')) && '["windows"]' ||
+            '["windows","macos"]') }}
+    env:
+      NATIVE_TESTS: ${{ matrix.os == 'windows' && 'ClipboardImageTests MSWindowsClipboardTests' || 'OSXClipboardTests' }}
 
     steps:
       - uses: actions/checkout@v6
@@ -59,14 +57,14 @@ jobs:
         uses: ./.github/actions/install-dependencies
         with:
           qt-version: 6.11.3
-          vcpkg-triplet: ${{ matrix.target.vcpkg-triplet }}
+          vcpkg-triplet: ${{ matrix.os == 'windows' && 'x64-windows-release' || '' }}
 
       - name: Configure
         run: >-
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           -DBUILD_INSTALLER=ON -DBUILD_TESTS=ON -DSKIP_BUILD_TESTS=ON
           -DPACKAGE_VERSION_LABEL=clipboard-${{ github.run_number }}
-          ${{ matrix.target.config-args }} ${{ steps.deps.outputs.vcpkg-cmake-config }}
+          ${{ matrix.os == 'windows' && '-G Ninja' || '-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14' }} ${{ steps.deps.outputs.vcpkg-cmake-config }}
 
       - name: Build applications and tests
         run: cmake --build build --config Release --parallel 4
@@ -77,7 +75,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          for suite in ClipboardTests ClipboardChunksTests ServerProxyTests ${{ matrix.target.native-test }}; do
+          for suite in ClipboardTests ClipboardChunksTests ServerProxyTests $NATIVE_TESTS; do
             ctest --test-dir build/src/unittests -C Release --output-on-failure \
               --no-tests=error --timeout 60 -R "^${suite}$"
           done
@@ -112,8 +110,11 @@ jobs:
       - name: Upload installation files
         uses: actions/upload-artifact@v7
         with:
-          name: deskflow-clipboard-${{ matrix.target.name }}
-          path: ${{ matrix.target.packages }}
+          name: deskflow-clipboard-${{ matrix.os == 'windows' && 'windows-x64' || 'macos-arm64' }}
+          path: |
+            build/deskflow-*-win-x64.msi
+            build/deskflow-*-win-x64-portable.zip
+            build/deskflow-*-macos-arm64.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

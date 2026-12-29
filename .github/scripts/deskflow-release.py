@@ -77,18 +77,22 @@ def merge_release(head: str, previous: str, tag: str, upstream: str) -> str:
     if run("git", "rev-parse", "FETCH_HEAD^{commit}") != upstream:
         raise SystemExit("Upstream tag moved during fetch")
     run("git", "merge-base", "--is-ancestor", previous, upstream)
-    tree = run("git", "merge-tree", "--write-tree", head, upstream).splitlines()[0]
-    run("git", "read-tree", commit(tree))
-    # 发版入口、权限与安装脚本由 fork 维护, 不让上游工作流覆盖本仓库的控制逻辑.
-    run("git", "restore", "--staged", f"--source={head}", "--", ".github/workflows", ".github/scripts")
-    blob = run("git", "hash-object", "-w", "--stdin", data=f"{tag} {upstream}\n")
-    run("git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{BASE_FILE}")
     # 相同的父提交产生相同的候选提交, 便于安全重试.
     date = run("git", "show", "-s", "--format=%cI", upstream)
     for role in ("AUTHOR", "COMMITTER"):
         os.environ[f"GIT_{role}_NAME"] = "github-actions[bot]"
         os.environ[f"GIT_{role}_EMAIL"] = "41898282+github-actions[bot]@users.noreply.github.com"
         os.environ[f"GIT_{role}_DATE"] = date
+    # 先保留 fork 的发版入口和安装脚本, 避免上游连续修改同一工作流造成假冲突.
+    # 临时提交只参与三方合并, 最终的两个父提交仍是 fork 和官方原始提交.
+    run("git", "read-tree", upstream)
+    run("git", "restore", "--staged", f"--source={head}", "--", ".github/workflows", ".github/scripts")
+    filtered = commit(run("git", "commit-tree", run("git", "write-tree"), "-p", upstream,
+                          "-m", "Keep fork workflows for merging"))
+    tree = run("git", "merge-tree", "--write-tree", head, filtered).splitlines()[0]
+    run("git", "read-tree", commit(tree))
+    blob = run("git", "hash-object", "-w", "--stdin", data=f"{tag} {upstream}\n")
+    run("git", "update-index", "--add", "--cacheinfo", f"100644,{blob},{BASE_FILE}")
     return commit(run("git", "commit-tree", run("git", "write-tree"), "-p", head, "-p", upstream,
                       "-m", f"chore: 同步 Deskflow {tag} 并保留剪贴板修复"))
 

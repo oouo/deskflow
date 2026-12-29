@@ -60,19 +60,47 @@ jobs:
           printf '#include "deskflow/KeyTypes.h"\n' | clang -x objective-c -fsyntax-only -D__APPLE__=1 -I"$RUNNER_TEMP/src/lib" -
           printf 'Source commit %s\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
-  # 这项任务只在确认无更新时运行. 用成功的任务名标记这类检查, 不靠缺少安装包来推断.
-  retain-no-update:
-    name: No new stable release
+  # 只在周检时维护定时配置. 保留无更新任务的名称, 供滚动清理精确识别.
+  weekly-maintenance:
+    name: ${{ needs.prepare.outputs.no_update == 'true' && 'No new stable release' || 'Weekly release maintenance' }}
     needs: prepare
     if: >-
-      github.event_name == 'schedule' && github.run_attempt == '1' &&
-      needs.prepare.outputs.no_update == 'true' && needs.prepare.outputs.source == ''
+      !cancelled() && github.repository == 'oouo/deskflow' && github.ref == 'refs/heads/fix/image-clipboard' &&
+      github.event_name == 'schedule' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
     steps:
+      - name: Check the weekly release schedule
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          workflow="repos/$GITHUB_REPOSITORY/actions/workflows/clipboard-build.yml"
+          active_workflow_time() {
+            gh api "$workflow" --jq 'select(.state == "active") | .updated_at // empty'
+          }
+
+          # GitHub 不公开停用倒计时. 以工作流更新时间控制刷新频率, 不重新打开已停用的工作流.
+          updated=$(active_workflow_time)
+          [[ -n "$updated" ]] || exit 0
+          updated_seconds=$(date -d "$updated" +%s)
+          if (( $(date +%s) - updated_seconds < 28 * 86400 )); then
+            exit 0
+          fi
+
+          gh api -X PUT "$workflow/enable"
+          refreshed=$(active_workflow_time)
+          if [[ -z "$refreshed" || "$refreshed" == "$updated" ]]; then
+            echo "::warning::GitHub did not confirm a new workflow timestamp. Check the weekly release schedule."
+          else
+            echo "Weekly release workflow updated at $refreshed."
+          fi
+
       - name: Keep the latest scheduled check without an update
+        if: needs.prepare.result == 'success' && needs.prepare.outputs.no_update == 'true' && needs.prepare.outputs.source == ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

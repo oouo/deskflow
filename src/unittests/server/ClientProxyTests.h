@@ -22,6 +22,11 @@ private Q_SLOTS:
   void keyRepeat();
   void keyUp_data();
   void keyUp();
+  void slowClipboardKeepsMouseAheadOfNextChunk();
+  void pasteWaitsForLastClipboardReply_data();
+  void pasteWaitsForLastClipboardReply();
+  void cancelledPasteIsNotReplayed_data();
+  void cancelledPasteIsNotReplayed();
 
 private:
   Log m_log;

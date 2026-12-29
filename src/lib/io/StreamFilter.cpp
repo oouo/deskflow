@@ -51,6 +51,11 @@ void StreamFilter::flush()
   getStream()->flush();
 }
 
+bool StreamFilter::hasPendingOutput() const
+{
+  return getStream()->hasPendingOutput();
+}
+
 void StreamFilter::shutdownInput()
 {
   getStream()->shutdownInput();

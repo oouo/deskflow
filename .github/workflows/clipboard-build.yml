@@ -98,7 +98,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          for suite in ClipboardTests ClipboardChunksTests ServerProxyTests $NATIVE_TESTS; do
+          for suite in ClipboardTests ClipboardChunksTests ServerProxyTests ClientProxyTests $NATIVE_TESTS; do
             ctest --test-dir build/src/unittests -C Release --output-on-failure \
               --no-tests=error --timeout 60 -R "^${suite}$"
           done

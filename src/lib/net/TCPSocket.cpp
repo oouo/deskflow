@@ -226,6 +226,12 @@ void TCPSocket::shutdownOutput()
   }
 }
 
+bool TCPSocket::hasPendingOutput() const
+{
+  Lock lock(&m_mutex);
+  return m_outputBuffer.getSize() != 0;
+}
+
 bool TCPSocket::isReady() const
 {
   Lock lock(&m_mutex);

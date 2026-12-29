@@ -59,6 +59,12 @@ public:
   */
   virtual void flush() = 0;
 
+  //! 是否还有数据尚未写出. 同步流无待发缓存.
+  virtual bool hasPendingOutput() const
+  {
+    return false;
+  }
+
   //! Shutdown input
   /*!
   Shutdown the input side of the stream.  Any pending input data is

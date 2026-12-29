@@ -354,6 +354,7 @@ void ServerProxy::onInfoChanged()
 bool ServerProxy::onGrabClipboard(ClipboardID id)
 {
   LOG_VERBOSE("sending clipboard %d changed", id);
+  m_clipboardSender.cancel(id);
   ProtocolUtil::writef(m_stream, kMsgCClipboard, id, m_seqNum);
   return true;
 }
@@ -569,6 +570,7 @@ void ServerProxy::grabClipboard()
   }
 
   // forward
+  m_clipboardSender.cancel(id);
   m_client->grabClipboard(id);
 }
 

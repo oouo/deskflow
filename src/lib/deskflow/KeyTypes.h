@@ -273,6 +273,15 @@ static const KeyID kKeyLaunchpad = 0xE0C1;
 
 //@}
 
+inline constexpr bool isPasteShortcut(KeyID key, KeyModifierMask mask)
+{
+  if (key == kKeyInsert || key == kKeyKP_Insert)
+    return (mask & KeyModifierShift) != 0;
+
+  constexpr auto commands = KeyModifierControl | KeyModifierMeta | KeyModifierSuper;
+  return (key == 'v' || key == 'V') && (mask & commands) != 0 && (mask & KeyModifierAltGr) == 0;
+}
+
 struct KeyNameMapEntry
 {
   const char *m_name;

@@ -12,8 +12,8 @@
 #include "client/ServerProxy.h"
 #include "deskflow/AppUtil.h"
 #include "deskflow/Clipboard.h"
-#include "deskflow/ProtocolTypes.h"
 #include "deskflow/ClipboardChunk.h"
+#include "deskflow/ProtocolTypes.h"
 #include "io/IStream.h"
 
 #include <QBuffer>
@@ -119,6 +119,13 @@ public:
     }
     return static_cast<uint32_t>(std::min<size_t>(total, UINT32_MAX));
   }
+
+  bool hasPendingOutput() const override
+  {
+    return outputBlocked;
+  }
+
+  bool outputBlocked = false;
 
   const std::vector<std::string> &written() const
   {
@@ -377,11 +384,8 @@ void ServerProxyTests::onClipboardChanged_largeClipboard_sendsOneChunkPerFlush()
   QCOMPARE(clipboardChunkType(stream.written().at(2)), ChunkType::DataChunk);
 
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
-  QCOMPARE(stream.written().size(), static_cast<size_t>(4));
-  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
-
-  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
   QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
   QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataEnd);
 
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
@@ -405,13 +409,14 @@ void ServerProxyTests::onClipboardChanged_otherClipboardInFlight_waitsForTransfe
 
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
-  QCOMPARE(stream.written().size(), static_cast<size_t>(6));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(7));
   QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataEnd);
   QCOMPARE(clipboardChunkId(stream.written().at(3)), kClipboardClipboard);
   QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataStart);
   QCOMPARE(clipboardChunkId(stream.written().at(4)), kClipboardSelection);
   QCOMPARE(clipboardChunkType(stream.written().at(5)), ChunkType::DataChunk);
   QCOMPARE(clipboardChunkId(stream.written().at(5)), kClipboardSelection);
+  QCOMPARE(clipboardChunkType(stream.written().at(6)), ChunkType::DataEnd);
 }
 
 void ServerProxyTests::onClipboardChanged_sameClipboardInFlight_restartsTransfer()
@@ -425,14 +430,20 @@ void ServerProxyTests::onClipboardChanged_sameClipboardInFlight_restartsTransfer
   fillWithText(newer, 10);
 
   proxy.onClipboardChanged(kClipboardClipboard, &older);
+  stream.outputBlocked = true;
+  for (int i = 0; i < 32; ++i)
+    proxy.onClipboardChanged(kClipboardClipboard, &older);
   proxy.onClipboardChanged(kClipboardClipboard, &newer);
 
-  QCOMPARE(stream.written().size(), static_cast<size_t>(4));
-  QCOMPARE(clipboardChunkType(stream.written().at(2)), ChunkType::DataStart);
-  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
-
+  // 旧的排空通知可能比下一次写入晚到. 阻塞时只允许一个数据块等待发送.
+  QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
+  QCOMPARE(stream.written().size(), static_cast<size_t>(2));
+  stream.outputBlocked = false;
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
   QCOMPARE(stream.written().size(), static_cast<size_t>(5));
+  QCOMPARE(clipboardChunkType(stream.written().at(2)), ChunkType::DataStart);
+  QCOMPARE(clipboardChunkType(stream.written().at(3)), ChunkType::DataChunk);
+  QVERIFY(stream.written().at(3).ends_with(newer.marshall()));
   QCOMPARE(clipboardChunkType(stream.written().at(4)), ChunkType::DataEnd);
 
   QVERIFY(events.dispatchEvent(Event(EventTypes::StreamOutputFlushed, stream.getEventTarget())));
@@ -484,8 +495,8 @@ void ServerProxyTests::clipboardImageRoundTrip()
     QVERIFY(packet.starts_with("DCLP"));
     incoming.push(packet.substr(4));
     const auto result = ClipboardChunk::assemble(&incoming, cached, id, seq, state, source.marshalledSize());
-    const auto expected = i == 0 ? TransferState::Started
-                                 : (i == chunks + 1 ? TransferState::Finished : TransferState::InProgress);
+    const auto expected =
+        i == 0 ? TransferState::Started : (i == chunks + 1 ? TransferState::Finished : TransferState::InProgress);
     QCOMPARE(result, expected);
   }
   QCOMPARE(id, kClipboardClipboard);

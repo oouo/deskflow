@@ -14,87 +14,95 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
-ClipboardSender::ClipboardSender(IEventQueue *events, deskflow::IStream *stream)
+ClipboardSender::ClipboardSender(IEventQueue *events, deskflow::IStream *stream, std::function<void()> requestAck)
     : m_events(events),
       m_stream(stream),
-      m_streamTarget(stream->getEventTarget())
+      m_streamTarget(stream->getEventTarget()),
+      m_requestAck(std::move(requestAck))
 {
-  // one chunk per flush, so input written meanwhile isn't queued behind the whole clipboard
-  m_events->addHandler(EventTypes::StreamOutputFlushed, m_streamTarget, [this](const auto &) { sendNextChunk(); });
+  if (m_requestAck)
+    return;
+
+  m_events->addHandler(EventTypes::StreamOutputFlushed, m_streamTarget, [this](const auto &) {
+    // 数据头和内容的写入可能各触发一次排空通知, 处理旧通知前要核对当前队列.
+    if (m_inFlight != kClipboardEnd && !m_stream->hasPendingOutput())
+      acknowledge();
+  });
 }
 
 ClipboardSender::~ClipboardSender()
 {
-  m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
+  if (!m_requestAck)
+    m_events->removeHandler(EventTypes::StreamOutputFlushed, m_streamTarget);
 }
 
 void ClipboardSender::sendClipboard(std::string data, ClipboardID id, uint32_t sequence)
 {
-  if (m_sending && id != m_currentId) {
-    LOG_DEBUG("queueing clipboard %d behind clipboard %d", id, m_currentId);
-    m_queued[id] = Transfer{std::move(data), sequence};
-  } else {
-    if (m_sending) {
-      LOG_DEBUG("restarting clipboard %d transfer with newer data", id);
-    }
-    beginTransfer(id, Transfer{std::move(data), sequence});
-  }
-}
-
-void ClipboardSender::sendRemaining()
-{
-  if (m_sending) {
-    LOG_DEBUG("sending the rest of clipboard %d ahead of input", m_currentId);
-  }
-  while (m_sending) {
+  m_pending[id] = Transfer{std::move(data), sequence};
+  if (m_inFlight == kClipboardEnd)
     sendNextChunk();
-  }
 }
 
-void ClipboardSender::beginTransfer(ClipboardID id, Transfer transfer)
+void ClipboardSender::cancel(ClipboardID id)
 {
-  m_current = std::move(transfer);
-  m_currentId = id;
-  m_sent = 0;
-  m_sending = true;
-  m_sinceStart.start();
+  // 已写出的块仍须等待排空, 否则每次换图都会多挤入一个首块.
+  m_pending[id].reset();
+}
 
-  const std::unique_ptr<ClipboardChunk> start(
-      ClipboardChunk::start(id, m_current.sequence, std::to_string(m_current.data.size()))
-  );
-  ClipboardChunk::send(m_stream, *start);
+bool ClipboardSender::hasPending(ClipboardID id) const
+{
+  return m_pending[id].has_value();
+}
+
+void ClipboardSender::acknowledge()
+{
+  if (m_inFlight == kClipboardEnd)
+    return;
+
+  auto &current = m_pending[m_inFlight];
+  if (current && current->endSent)
+    current.reset();
   sendNextChunk();
 }
 
 void ClipboardSender::sendNextChunk()
 {
-  if (!m_sending) {
-    return;
+  if (m_inFlight == kClipboardEnd || !m_pending[m_inFlight]) {
+    const auto next = std::ranges::find_if(m_pending, [](const auto &item) { return item.has_value(); });
+    m_inFlight = static_cast<ClipboardID>(next - m_pending.begin());
+    if (m_inFlight == kClipboardEnd)
+      return;
   }
 
-  if (m_sent < m_current.data.size()) {
-    const auto size = std::min(kChunkSize, m_current.data.size() - m_sent);
+  const auto id = m_inFlight;
+  auto &transfer = *m_pending[id];
+  if (transfer.sent == 0) {
+    m_sinceStart.start();
+    const std::unique_ptr<ClipboardChunk> start(
+        ClipboardChunk::start(id, transfer.sequence, std::to_string(transfer.data.size()))
+    );
+    ClipboardChunk::send(m_stream, *start);
+  }
+
+  const auto size = std::min(kChunkSize, transfer.data.size() - transfer.sent);
+  if (size != 0) {
     const std::unique_ptr<ClipboardChunk> chunk(
-        ClipboardChunk::data(m_currentId, m_current.sequence, m_current.data.substr(m_sent, size))
+        ClipboardChunk::data(id, transfer.sequence, transfer.data.substr(transfer.sent, size))
     );
     ClipboardChunk::send(m_stream, *chunk);
-    m_sent += size;
-  } else {
-    const std::unique_ptr<ClipboardChunk> end(ClipboardChunk::end(m_currentId, m_current.sequence));
-    ClipboardChunk::send(m_stream, *end);
-    const auto transfer = ClipboardChunk::describeTransfer(m_current.data.size(), m_sinceStart.elapsed());
-    LOG_DEBUG("sent clipboard %d: %s", m_currentId, transfer.constData());
-
-    m_sending = false;
-    m_current = {};
-
-    const auto next = std::ranges::find_if(m_queued, [](const auto &queued) { return queued.has_value(); });
-    if (next != m_queued.end()) {
-      const auto nextId = static_cast<ClipboardID>(next - m_queued.begin());
-      auto transfer = std::move(**next);
-      next->reset();
-      beginTransfer(nextId, std::move(transfer));
-    }
+    transfer.sent += size;
   }
+  // 结束标志和最后一块一起发, 小图和文本只需一次写入机会.
+  if (transfer.sent == transfer.data.size()) {
+    const std::unique_ptr<ClipboardChunk> end(ClipboardChunk::end(id, transfer.sequence));
+    ClipboardChunk::send(m_stream, *end);
+    const auto description = ClipboardChunk::describeTransfer(transfer.sent, m_sinceStart.elapsed());
+    LOG_DEBUG("sent clipboard %d: %s", id, description.constData());
+    transfer.endSent = true;
+    std::string{}.swap(transfer.data);
+  }
+  if (m_requestAck)
+    m_requestAck();
 }

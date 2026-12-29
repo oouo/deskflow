@@ -36,6 +36,7 @@ jobs:
       source: ${{ steps.select.outputs.source }}
       tag: ${{ steps.select.outputs.tag }}
       upstream: ${{ steps.select.outputs.upstream }}
+      no_update: ${{ steps.select.outputs.no_update }}
     steps:
       - uses: actions/checkout@v6
       - name: Check upstream and select a candidate
@@ -58,6 +59,49 @@ jobs:
           git archive "$SOURCE_SHA" src/lib/deskflow/KeyTypes.h src/lib/common/KeyModifierID.h | tar -x -C "$RUNNER_TEMP"
           printf '#include "deskflow/KeyTypes.h"\n' | clang -x objective-c -fsyntax-only -D__APPLE__=1 -I"$RUNNER_TEMP/src/lib" -
           printf 'Source commit %s\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  # 这项任务只在确认无更新时运行. 用成功的任务名标记这类检查, 不靠缺少安装包来推断.
+  retain-no-update:
+    name: No new stable release
+    needs: prepare
+    if: >-
+      github.event_name == 'schedule' && github.run_attempt == '1' &&
+      needs.prepare.outputs.no_update == 'true' && needs.prepare.outputs.source == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the latest scheduled check without an update
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # 先完成分页, 删除时不再改变待遍历的结果集.
+          older=$(gh api --paginate "$api/workflows/clipboard-build.yml/runs?event=schedule&branch=fix%2Fimage-clipboard&status=success&per_page=100" --jq '
+            .workflow_runs[]
+            | select(.event == "schedule" and .head_branch == "fix/image-clipboard"
+                and .path == ".github/workflows/clipboard-build.yml" and .head_repository.full_name == "oouo/deskflow"
+                and .status == "completed" and .conclusion == "success" and .run_attempt == 1)
+            | [.run_number, .id] | @tsv')
+          while read -r number id; do
+            [[ $number =~ ^[1-9][0-9]*$ && $id =~ ^[1-9][0-9]*$ && $id != "$GITHUB_RUN_ID" ]] || continue
+            (( number < GITHUB_RUN_NUMBER )) || continue
+            url="$api/runs/$id"
+            # 除版本检查和本任务外, 任何实际执行过的任务都必须保留.
+            eligible=$(gh api "$url/jobs?filter=all&per_page=100" --jq '
+              .total_count == (.jobs | length) and
+              ([.jobs[] | select(.conclusion != "skipped")] |
+                all(.[]; .conclusion == "success") and (map(.name) | sort) == ["No new stable release", "prepare"])')
+            [[ $eligible == true ]] || continue
+            [[ $(gh api "$url/artifacts?per_page=1" --jq '.total_count') == 0 ]] || continue
+            # 再次核对状态, 保留期间由用户手动重跑的检查.
+            [[ $(gh api "$url" --jq '.run_attempt == 1 and .status == "completed" and .conclusion == "success"') == true ]] || continue
+            gh api -X DELETE "$url"
+            echo "Removed older scheduled check #$number without an update."
+          done <<< "$older"
 
   build:
     needs: prepare

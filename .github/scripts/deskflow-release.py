@@ -107,6 +107,10 @@ def prepare(head: str, preview: bool) -> None:
     name = f"oouo-{tag}"
     published = find_release(name)
     if published and not published["draft"]:
+        # 同一稳定版已正式发布才能滚动清理. 已尝试但未发布的候选版本不能标记为无更新.
+        if (not preview and tag == current and published.get("prerelease") is False
+                and os.environ["GITHUB_EVENT_NAME"] == "schedule"):
+            output(no_update="true")
         print(f"{name} already published. Nothing to build.")
         return
     if remote_ref("origin", BRANCH) != head:

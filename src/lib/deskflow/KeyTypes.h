@@ -273,6 +273,8 @@ static const KeyID kKeyLaunchpad = 0xE0C1;
 
 //@}
 
+// OSXMediaKeySupport.m 也引用此头文件, 快捷键判断仅供 C++ 服务端使用.
+#ifdef __cplusplus
 inline constexpr bool isPasteShortcut(KeyID key, KeyModifierMask mask)
 {
   if (key == kKeyInsert || key == kKeyKP_Insert)
@@ -281,6 +283,7 @@ inline constexpr bool isPasteShortcut(KeyID key, KeyModifierMask mask)
   constexpr auto commands = KeyModifierControl | KeyModifierMeta | KeyModifierSuper;
   return (key == 'v' || key == 'V') && (mask & commands) != 0 && (mask & KeyModifierAltGr) == 0;
 }
+#endif
 
 struct KeyNameMapEntry
 {

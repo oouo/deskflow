@@ -257,3 +257,55 @@ jobs:
           archive: false
           overwrite: true
           retention-days: 14
+
+  # 在主流程里先判断是否需要备用 Mac, 成功或无新版本时不另建运行记录.
+  request-mac-retry:
+    needs: [build, repack-mac]
+    if: >-
+      !cancelled() && github.repository == 'oouo/deskflow' &&
+      github.ref == 'refs/heads/fix/image-clipboard' && github.run_attempt == '1' &&
+      (contains(fromJSON('["failure","cancelled"]'), needs.build.result) ||
+       contains(fromJSON('["failure","cancelled"]'), needs.repack-mac.result))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Request a retry only for a failed Mac runner or dependency download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          # 仅处理 Mac 机器和下载故障. 编译、测试、签名错误留给开发者检查.
+          target=$(gh api "$api/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" --jq '
+            .jobs[] | select(.name == "macos-universal" or .name == "macos-arm64" or .name == "repack-mac")
+            | select(.conclusion == "cancelled" or .conclusion == "failure" or .conclusion == "timed_out")
+            | [.steps[]? | select(.conclusion == "failure") | .name] as $failed
+            | if (.steps | length) == 0 or any($failed[];
+                 . == "Set up job" or . == "Run actions/checkout@v6" or . == "Run actions/setup-python@v6"
+                 or . == "Install Qt and platform dependencies") then "\(.id):runner"
+              elif any($failed[];
+                 . == "Prepare dual-architecture OpenSSL and configure universal build"
+                 or . == "Build DMG and test the signed GUI and core"
+                 or . == "Repackage and test the original signed application") then "\(.id):download"
+              else empty end')
+          if [[ -z "$target" ]]; then
+            echo "No Mac runner or dependency failure to retry."
+            exit 0
+          fi
+          [[ $target =~ ^([0-9]+):(runner|download)$ ]]
+          job=${BASH_REMATCH[1]}
+          if [[ ${BASH_REMATCH[2]} == download ]]; then
+            # 配置和打包步骤还包含编译与签名. 只认本步骤最终未恢复的下载错误.
+            if ! gh api "$api/jobs/$job/logs" | awk '
+              /##\[group\]Run |openssl-.*tar.gz: OK|Successfully installed / { bad=0 }
+              /curl: \((5|6|7|18|28|35|52|55|56|92)\)|curl: \(22\).* (429|5[0-9][0-9])/ { bad=1 }
+              /ERROR: .*(HTTPSConnectionPool|ReadTimeout|ConnectionError|Connection reset|timed out|too many (429|5[0-9][0-9]))/ { bad=1 }
+              END { exit !bad }'; then
+              echo "No confirmed dependency download failure."
+              exit 0
+            fi
+          fi
+          gh api -X POST "$api/workflows/retry-mac.yml/dispatches" \
+            -f ref="$GITHUB_REF_NAME" -f "inputs[job_id]=$job"
